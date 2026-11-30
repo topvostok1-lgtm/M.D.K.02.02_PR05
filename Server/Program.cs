@@ -7,121 +7,127 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace Server
+namespace ManagerLicense
 {
-    public class ClientSession
-    {
-        public string Code { get; set; }
-        public string Ip { get; set; }
-        public int Port { get; set; }
-        public DateTime ConnectedAt { get; set; }
-        public DateTime LastSeen { get; set; }
-        public TcpClient Tcp { get; set; }
-        public StreamWriter Writer { get; set; }
-        public bool Kicked { get; set; }
-    }
-
     class Program
     {
+        static string serverIp = "127.0.0.1";
+        static int serverPort = 5000;
+        static int maxClients = 2;
+        static int codeLifetime = 120;
+
         static Dictionary<string, ClientSession> sessions = new Dictionary<string, ClientSession>();
-        static readonly object lockObj = new object();
-        static int maxClients = 5;
-        static int codeLifetimeSec = 60;
+        static object lockObj = new object();
+
+        class ClientSession
+        {
+            public string Code { get; set; }
+            public string Ip { get; set; }
+            public int Port { get; set; }
+            public DateTime ConnectedAt { get; set; }
+            public TcpClient Tcp { get; set; }
+        }
 
         static void Main(string[] args)
         {
             Console.WriteLine("=== НАСТРОЙКА СЕРВЕРА ===");
-            Console.Write("IP сервера (например, 127.0.0.1): ");
-            string ip = Console.ReadLine();
-            Console.Write("Порт сервера (например, 5000): ");
-            int port = int.Parse(Console.ReadLine());
-            Console.Write("Максимум клиентов (лицензий): ");
+            Console.Write("Please provide the IP address of the license server: ");
+            serverIp = Console.ReadLine();
+            Console.Write("Please specify the license server port: ");
+            serverPort = int.Parse(Console.ReadLine());
+            Console.Write("Please indicate the largest number of clients: ");
             maxClients = int.Parse(Console.ReadLine());
-            Console.Write("Время жизни кода (сек): ");
-            codeLifetimeSec = int.Parse(Console.ReadLine());
-            Console.Write("Интервал подтверждения (сек): ");
-            int heartbeatSec = int.Parse(Console.ReadLine());
+            Console.Write("Specify the token lifetime: ");
+            codeLifetime = int.Parse(Console.ReadLine());
 
-            TcpListener listener = new TcpListener(IPAddress.Parse(ip), port);
+            Console.WriteLine("To change, write the command: /config");
+            Console.WriteLine("Commands to connect to the server:");
+            PrintHelp();
+
+            // Запускаем сервер в фоне
+            TcpListener listener = new TcpListener(IPAddress.Parse(serverIp), serverPort);
             listener.Start();
-            Console.WriteLine("\nСервер запущен на " + ip + ":" + port);
+            Console.WriteLine("[System] Server started on " + serverIp + ":" + serverPort);
 
-            Task.Run(() =>
-            {
-                while (true)
-                {
-                    TcpClient client = listener.AcceptTcpClient();
-                    Task.Run(() => HandleClient(client));
-                }
-            });
+            Task.Run(() => AcceptClients(listener));
+            Task.Run(() => MonitorTimeouts());
 
-            // Поток проверки времени жизни
-            Task.Run(() =>
-            {
-                while (true)
-                {
-                    Thread.Sleep(1000);
-                    DateTime now = DateTime.Now;
-                    List<ClientSession> toRemove = new List<ClientSession>();
-
-                    lock (lockObj)
-                    {
-                        foreach (var s in sessions.Values)
-                        {
-                            if ((now - s.LastSeen).TotalSeconds > codeLifetimeSec)
-                            {
-                                toRemove.Add(s);
-                            }
-                        }
-                        foreach (var s in toRemove)
-                        {
-                            sessions.Remove(s.Code);
-                            try { s.Tcp.Close(); } catch { }
-                            Console.WriteLine("[TIMEOUT] Клиент " + s.Code + " отключён по времени.");
-                        }
-                    }
-                }
-            });
-
-            // Консольные команды
-            Console.WriteLine("\nДоступные команды: list | kick <код> | help");
+            // Основной цикл команд
             while (true)
             {
-                string cmd = Console.ReadLine();
-                if (string.IsNullOrWhiteSpace(cmd)) continue;
-                cmd = cmd.Trim().ToLower();
+                string input = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(input)) continue;
+                input = input.Trim().ToLower();
 
-                if (cmd == "list")
+                if (input == "/help")
+                {
+                    PrintHelp();
+                }
+                else if (input == "/config")
+                {
+                    Console.WriteLine("--- Changing configuration ---");
+                    Console.Write("New IP: "); serverIp = Console.ReadLine();
+                    Console.Write("New Port: "); serverPort = int.Parse(Console.ReadLine());
+                    Console.Write("New max clients: "); maxClients = int.Parse(Console.ReadLine());
+                    Console.Write("New token lifetime: "); codeLifetime = int.Parse(Console.ReadLine());
+                    Console.WriteLine("[System] Config updated.");
+                }
+                else if (input == "/status")
                 {
                     lock (lockObj)
                     {
-                        Console.WriteLine("Код      | IP:порт              | Время подключения   | Длительность");
-                        Console.WriteLine("---------+----------------------+---------------------+-------------");
-                        foreach (var s in sessions.Values.OrderBy(v => v.ConnectedAt))
+                        Console.WriteLine("Client count: " + sessions.Count);
+                        Console.WriteLine("--------------------------------------------------");
+                        foreach (var s in sessions.Values)
                         {
                             var dur = (DateTime.Now - s.ConnectedAt).TotalSeconds;
-                            Console.WriteLine(string.Format("{0,-8} | {1,-20} | {2:HH:mm:ss}          | {3,5:F0} сек", s.Code, s.Ip + ":" + s.Port, s.ConnectedAt, dur));
+                            Console.WriteLine("Client: " + s.Code + ", time connection: " + s.ConnectedAt.ToString("HH:mm:ss dd.MM") + ", duration: " + dur.ToString("F0"));
                         }
-                        Console.WriteLine("Всего клиентов: " + sessions.Count + "/" + maxClients);
+                        Console.WriteLine("--------------------------------------------------");
                     }
                 }
-                else if (cmd.StartsWith("kick "))
+                else if (input.StartsWith("/disconnect "))
                 {
-                    string code = cmd.Substring(5).Trim();
+                    string code = input.Substring(12).Trim();
                     lock (lockObj)
                     {
                         if (sessions.ContainsKey(code))
                         {
                             ClientSession s = sessions[code];
-                            s.Kicked = true;
                             try { s.Tcp.Close(); } catch { }
                             sessions.Remove(code);
-                            Console.WriteLine("Клиент " + code + " отключён администратором.");
+                            Console.WriteLine("Client: " + code + " disconnected from server");
                         }
-                        else Console.WriteLine("Код не найден.");
+                        else
+                        {
+                            Console.WriteLine("Client not found.");
+                        }
                     }
                 }
-                else if (cmd == "help") Console.WriteLine("list | kick <код>");
+                else
+                {
+                    Console.WriteLine("Unknown command. Type /help");
+                }
+            }
+        }
+
+        static void PrintHelp()
+        {
+            Console.WriteLine("/config - set initial settings");
+            Console.WriteLine("/status - list of users connected to the server");
+            Console.WriteLine("/disconnect <code> - disconnecting users from the server");
+        }
+
+        static void AcceptClients(TcpListener listener)
+        {
+            while (true)
+            {
+                try
+                {
+                    TcpClient tcp = listener.AcceptTcpClient();
+                    Task.Run(() => HandleClient(tcp));
+                }
+                catch { }
             }
         }
 
@@ -138,7 +144,7 @@ namespace Server
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
-                    if (line == "REQUEST")
+                    if (line == "/connect" || line == "REQUEST")
                     {
                         lock (lockObj)
                         {
@@ -155,13 +161,11 @@ namespace Server
                                 Ip = ep.Address.ToString(),
                                 Port = ep.Port,
                                 ConnectedAt = DateTime.Now,
-                                LastSeen = DateTime.Now,
-                                Tcp = tcp,
-                                Writer = writer
+                                Tcp = tcp
                             };
                             sessions[code] = session;
                             writer.WriteLine("OK " + code);
-                            Console.WriteLine("[CONNECT] Новый клиент: " + code + " " + session.Ip + ":" + session.Port);
+                            Console.WriteLine("New user connected: " + code);
                         }
                     }
                     else if (line.StartsWith("KEEPALIVE "))
@@ -169,21 +173,17 @@ namespace Server
                         string code = line.Substring(10).Trim();
                         lock (lockObj)
                         {
-                            if (sessions.ContainsKey(code) && !sessions[code].Kicked &&
-                                (DateTime.Now - sessions[code].LastSeen).TotalSeconds <= codeLifetimeSec)
+                            if (sessions.ContainsKey(code))
                             {
-                                sessions[code].LastSeen = DateTime.Now;
                                 writer.WriteLine("VALID");
                             }
                             else
                             {
                                 writer.WriteLine("INVALID");
-                                if (sessions.ContainsKey(code)) sessions.Remove(code);
                                 break;
                             }
                         }
                     }
-                    else if (line == "QUIT") break;
                 }
             }
             catch { }
@@ -194,9 +194,19 @@ namespace Server
                     if (session != null && sessions.ContainsKey(session.Code))
                     {
                         sessions.Remove(session.Code);
+                        Console.WriteLine("Client: " + session.Code + " disconnected (connection lost)");
                     }
                 }
                 try { tcp.Close(); } catch { }
+            }
+        }
+
+        static void MonitorTimeouts()
+        {
+            while (true)
+            {
+                Thread.Sleep(1000);
+                
             }
         }
     }

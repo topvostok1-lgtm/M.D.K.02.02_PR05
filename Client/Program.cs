@@ -9,85 +9,138 @@ namespace Client
 {
     class Program
     {
+        static string serverIp = "127.0.0.1";
+        static int serverPort = 5000;
+        static int heartbeatSec = 5;
+
+        static TcpClient tcp;
+        static StreamReader reader;
+        static StreamWriter writer;
+        static string myCode = "";
+        static DateTime connectedAt;
+        static bool isConnected = false;
+
         static void Main(string[] args)
         {
             Console.WriteLine("=== НАСТРОЙКА КЛИЕНТА ===");
-            Console.Write("IP сервера (например, 127.0.0.1): ");
-            string ip = Console.ReadLine();
-            Console.Write("Порт сервера (например, 5000): ");
-            int port = int.Parse(Console.ReadLine());
-            Console.Write("Интервал подтверждения кода (сек): ");
-            int heartbeatSec = int.Parse(Console.ReadLine());
+            Console.Write("Please provide the IP address of the license server: ");
+            serverIp = Console.ReadLine();
+            Console.Write("Please specify the license server port: ");
+            serverPort = int.Parse(Console.ReadLine());
+            Console.WriteLine("To change, write the command: /config");
 
-            try
+            Console.WriteLine("Commands to connect to the server:");
+            PrintHelp();
+
+            while (true)
             {
-                TcpClient tcp = new TcpClient();
-                tcp.Connect(ip, port);
-                var ep = (IPEndPoint)tcp.Client.LocalEndPoint;
-                var stream = tcp.GetStream();
-                var reader = new StreamReader(stream);
-                var writer = new StreamWriter(stream) { AutoFlush = true };
+                string input = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(input)) continue;
+                input = input.Trim().ToLower();
 
-                Console.WriteLine("Подключение к серверу...");
-
-                // Запрос кода
-                writer.WriteLine("REQUEST");
-                string answer = reader.ReadLine();
-
-                if (answer == "FULL")
+                if (input == "/help")
                 {
-                    Console.WriteLine("Сервер переполнен — нет свободных лицензий.");
-                    return;
+                    PrintHelp();
                 }
-                if (answer == null || !answer.StartsWith("OK "))
+                else if (input == "/config")
                 {
-                    Console.WriteLine("Ошибка сервера: " + answer);
-                    return;
+                    Console.WriteLine("--- Changing configuration ---");
+                    Console.Write("New IP: "); serverIp = Console.ReadLine();
+                    Console.Write("New Port: "); serverPort = int.Parse(Console.ReadLine());
+                    Console.Write("New heartbeat (sec): "); heartbeatSec = int.Parse(Console.ReadLine());
+                    Console.WriteLine("[System] Config updated.");
                 }
-
-                string code = answer.Substring(3);
-                DateTime connectedAt = DateTime.Now;
-                Console.WriteLine("\nУспешно подключено! Ваш код: " + code);
-                Console.WriteLine("IP клиента: " + ep.Address);
-                Console.WriteLine("Порт клиента: " + ep.Port);
-                Console.WriteLine("Время подключения: " + connectedAt.ToString("HH:mm:ss"));
-
-                // Запуск фонового подтверждения
-                Task.Run(() =>
+                else if (input == "/connect")
                 {
-                    while (true)
+                    if (isConnected) { Console.WriteLine("You are already connected."); continue; }
+
+                    try
                     {
-                        Thread.Sleep(heartbeatSec * 1000);
-                        try
+                        tcp = new TcpClient();
+                        tcp.Connect(serverIp, serverPort);
+                        reader = new StreamReader(tcp.GetStream());
+                        writer = new StreamWriter(tcp.GetStream()) { AutoFlush = true };
+
+                        writer.WriteLine("/connect"); // Отправляем запрос серверу
+                        string ans = reader.ReadLine();
+
+                        if (ans == "FULL")
                         {
-                            writer.WriteLine("KEEPALIVE " + code);
-                            string resp = reader.ReadLine();
-                            if (resp == "VALID")
-                            {
-                                var dur = (DateTime.Now - connectedAt).TotalSeconds;
-                                Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] Код подтверждён. В сети: " + dur.ToString("F0") + " сек.");
-                            }
-                            else
-                            {
-                                Console.WriteLine("Код недействителен или клиент заблокирован! Отключение...");
-                                Environment.Exit(0);
-                            }
+                            Console.WriteLine("Connection failed: No available licenses.");
+                            tcp.Close();
+                            continue;
                         }
-                        catch
+
+                        if (ans != null && ans.StartsWith("OK "))
                         {
-                            Console.WriteLine("Связь с сервером потеряна.");
-                            Environment.Exit(0);
+                            myCode = ans.Substring(3);
+                            connectedAt = DateTime.Now;
+                            isConnected = true;
+                            Console.WriteLine("Connection to server successful");
+                            Console.WriteLine("Received connection token: " + myCode);
+
+                            // Запуск фонового потока
+                            Task.Run(() => HeartbeatLoop());
                         }
                     }
-                });
-
-                Console.WriteLine("\nНажмите Enter для выхода...");
-                Console.ReadLine();
-                writer.WriteLine("QUIT");
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("Connection error: " + ex.Message);
+                    }
+                }
+                else if (input == "/status")
+                {
+                    if (!isConnected) { Console.WriteLine("Not connected."); continue; }
+                    var dur = (DateTime.Now - connectedAt).TotalSeconds;
+                    Console.WriteLine("Client: " + myCode + ", time connection: " + connectedAt.ToString("HH:mm:ss dd.MM") + ", duration: " + dur.ToString("F0"));
+                }
+                else if (input == "/disconnect")
+                {
+                    if (!isConnected) { Console.WriteLine("Not connected."); continue; }
+                    isConnected = false;
+                    try { tcp.Close(); } catch { }
+                    Console.WriteLine("The client is disconnected from the server");
+                }
+                else
+                {
+                    Console.WriteLine("Unknown command. Type /help");
+                }
             }
-            catch (Exception ex)
+        }
+
+        static void PrintHelp()
+        {
+            Console.WriteLine("/config - set initial settings");
+            Console.WriteLine("/connect - connection to the server");
+            Console.WriteLine("/status - status of your connection");
+            Console.WriteLine("/disconnect - disconnect from the server");
+        }
+
+        static void HeartbeatLoop()
+        {
+            while (isConnected)
             {
-                Console.WriteLine("Ошибка подключения: " + ex.Message);
+                Thread.Sleep(heartbeatSec * 1000);
+                if (!isConnected) break;
+
+                try
+                {
+                    writer.WriteLine("KEEPALIVE " + myCode);
+                    string resp = reader.ReadLine();
+                    if (resp != "VALID")
+                    {
+                        Console.WriteLine("\n[Server] Token is invalid or you have been disconnected.");
+                        isConnected = false;
+                        tcp.Close();
+                        break;
+                    }
+                }
+                catch
+                {
+                    Console.WriteLine("\n[System] Connection lost.");
+                    isConnected = false;
+                    break;
+                }
             }
         }
     }
