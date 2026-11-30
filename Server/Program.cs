@@ -46,7 +46,6 @@ namespace Server
             listener.Start();
             Console.WriteLine("\nСервер запущен на " + ip + ":" + port);
 
-            // Поток приема подключений
             Task.Run(() =>
             {
                 while (true)
