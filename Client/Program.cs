@@ -19,6 +19,7 @@ namespace Client
         static string myCode = "";
         static DateTime connectedAt;
         static bool isConnected = false;
+        static CancellationTokenSource cts = new CancellationTokenSource();
 
         static void Main(string[] args)
         {
@@ -61,7 +62,7 @@ namespace Client
                         reader = new StreamReader(tcp.GetStream());
                         writer = new StreamWriter(tcp.GetStream()) { AutoFlush = true };
 
-                        writer.WriteLine("/connect"); // Отправляем запрос серверу
+                        writer.WriteLine("/connect");
                         string ans = reader.ReadLine();
 
                         if (ans == "FULL")
@@ -76,11 +77,16 @@ namespace Client
                             myCode = ans.Substring(3);
                             connectedAt = DateTime.Now;
                             isConnected = true;
+
+                            // Отменяем старый поток проверки
+                            cts.Cancel();
+                            cts = new CancellationTokenSource();
+                            var token = cts.Token;
+
                             Console.WriteLine("Connection to server successful");
                             Console.WriteLine("Received connection token: " + myCode);
 
-                            // Запуск фонового потока
-                            Task.Run(() => HeartbeatLoop());
+                            Task.Run(() => HeartbeatLoop(token));
                         }
                     }
                     catch (Exception ex)
@@ -98,6 +104,7 @@ namespace Client
                 {
                     if (!isConnected) { Console.WriteLine("Not connected."); continue; }
                     isConnected = false;
+                    cts.Cancel();
                     try { tcp.Close(); } catch { }
                     Console.WriteLine("The client is disconnected from the server");
                 }
@@ -116,17 +123,22 @@ namespace Client
             Console.WriteLine("/disconnect - disconnect from the server");
         }
 
-        static void HeartbeatLoop()
+        static void HeartbeatLoop(CancellationToken token)
         {
-            while (isConnected)
+            while (!token.IsCancellationRequested && isConnected)
             {
-                Thread.Sleep(heartbeatSec * 1000);
+                if (token.WaitHandle.WaitOne(heartbeatSec * 1000))
+                {
+                    break;
+                }
+
                 if (!isConnected) break;
 
                 try
                 {
                     writer.WriteLine("KEEPALIVE " + myCode);
                     string resp = reader.ReadLine();
+
                     if (resp != "VALID")
                     {
                         Console.WriteLine("\n[Server] Token is invalid or you have been disconnected.");

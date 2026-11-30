@@ -44,7 +44,6 @@ namespace ManagerLicense
             Console.WriteLine("Commands to connect to the server:");
             PrintHelp();
 
-            // Запускаем сервер в фоне
             TcpListener listener = new TcpListener(IPAddress.Parse(serverIp), serverPort);
             listener.Start();
             Console.WriteLine("[System] Server started on " + serverIp + ":" + serverPort);
@@ -52,7 +51,6 @@ namespace ManagerLicense
             Task.Run(() => AcceptClients(listener));
             Task.Run(() => MonitorTimeouts());
 
-            // Основной цикл команд
             while (true)
             {
                 string input = Console.ReadLine();
@@ -80,8 +78,10 @@ namespace ManagerLicense
                         Console.WriteLine("--------------------------------------------------");
                         foreach (var s in sessions.Values)
                         {
-                            var dur = (DateTime.Now - s.ConnectedAt).TotalSeconds;
-                            Console.WriteLine("Client: " + s.Code + ", time connection: " + s.ConnectedAt.ToString("HH:mm:ss dd.MM") + ", duration: " + dur.ToString("F0"));
+                            var passed = (DateTime.Now - s.ConnectedAt).TotalSeconds;
+                            var left = codeLifetime - passed;
+                            string status = left > 0 ? "TTL: " + left.ToString("F0") + " sec" : "EXPIRED";
+                            Console.WriteLine("Client: " + s.Code + " | IP: " + s.Ip + ":" + s.Port + " | Connected: " + s.ConnectedAt.ToString("HH:mm:ss") + " | " + status);
                         }
                         Console.WriteLine("--------------------------------------------------");
                     }
@@ -175,6 +175,8 @@ namespace ManagerLicense
                         {
                             if (sessions.ContainsKey(code))
                             {
+                                // ВАЖНО: Мы больше НЕ обновляем время!
+                                // last_seen не меняется, таймер тикает строго от ConnectedAt.
                                 writer.WriteLine("VALID");
                             }
                             else
@@ -206,7 +208,31 @@ namespace ManagerLicense
             while (true)
             {
                 Thread.Sleep(1000);
-                
+                DateTime now = DateTime.Now;
+                List<string> toRemove = new List<string>();
+
+                lock (lockObj)
+                {
+                    foreach (var s in sessions.Values)
+                    {
+                        // Проверяем время от момента подключения (ConnectedAt), а не от последнего сигнала!
+                        if ((now - s.ConnectedAt).TotalSeconds > codeLifetime)
+                        {
+                            toRemove.Add(s.Code);
+                        }
+                    }
+
+                    foreach (var code in toRemove)
+                    {
+                        if (sessions.ContainsKey(code))
+                        {
+                            ClientSession s = sessions[code];
+                            try { s.Tcp.Close(); } catch { }
+                            sessions.Remove(code);
+                            Console.WriteLine("Client: " + code + " disconnected (token expired)");
+                        }
+                    }
+                }
             }
         }
     }
